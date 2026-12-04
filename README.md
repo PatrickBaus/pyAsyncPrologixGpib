@@ -104,9 +104,10 @@ ip_address = "127.0.0.1"
 async def main():
     """This example will print the IDs of the two different SCPI devices"""
     try:
-        async with AsyncPrologixGpibEthernetController(
-            ip_address, pad=22
-        ) as gpib_device1, AsyncPrologixGpibEthernetController(ip_address, pad=10) as gpib_device2:
+        async with (
+            AsyncPrologixGpibEthernetController(ip_address, pad=22) as gpib_device1,
+            AsyncPrologixGpibEthernetController(ip_address, pad=10) as gpib_device2,
+        ):
             await gpib_device1.write(b"*IDN?")  # Automatically changes address to device 22
             print(await gpib_device1.read())
             await gpib_device2.write(b"*IDN?")  # Automatically changes address to device 10
