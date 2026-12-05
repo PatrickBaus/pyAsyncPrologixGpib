@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import errno  # The error numbers can be found in /usr/include/asm-generic/errno.h
 import logging
+import socket
 from asyncio import StreamWriter
 from types import TracebackType
 from typing import Any, Self, override
@@ -33,6 +34,67 @@ class NetworkError(ConnectionError):
 
 
 DEFAULT_WAIT_TIMEOUT = 1  # in seconds
+DEFAULT_KEEPALIVE_IDLE = 10.0  # in seconds, the time without data, before the first keepalive probe is sent
+DEFAULT_KEEPALIVE_INTERVAL = 5.0  # in seconds, the time between two unanswered keepalive probes
+DEFAULT_KEEPALIVE_COUNT = 3  # The number of unanswered keepalive probes, after which the connection is dead
+
+
+def enable_tcp_keepalive(sock: Any, idle: float, interval: float, count: int) -> bool:
+    """
+    Enable TCP keepalive on a socket, so that the operating system detects a host that vanished without closing the
+    connection, e.g. after a power loss or if the cable was pulled. Without it, an idle connection looks healthy
+    forever. The connection is declared dead after `idle` + `count` * `interval` seconds without an answer and the
+    socket fails with ETIMEDOUT.
+
+    Parameters
+    ----------
+    sock: socket.socket or asyncio.trsock.TransportSocket
+        The socket of the connection
+    idle: float
+        The time in seconds without data, before the first probe is sent
+    interval: float
+        The time in seconds between two unanswered probes
+    count: int
+        The number of unanswered probes, after which the connection is dead
+
+    Returns
+    -------
+    bool
+        True, if keepalive was enabled and the idle time, the interval and the count were all set. If False, the
+        operating system does not detect a dead peer in time on its own.
+    """
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        return False
+    # macOS calls the idle time TCP_KEEPALIVE. The values are whole seconds.
+    options = (
+        (getattr(socket, "TCP_KEEPIDLE", getattr(socket, "TCP_KEEPALIVE", None)), max(1, round(idle))),
+        (getattr(socket, "TCP_KEEPINTVL", None), max(1, round(interval))),
+        (getattr(socket, "TCP_KEEPCNT", None), max(1, count)),
+    )
+    configured = True
+    for option, value in options:
+        try:
+            if option is None:
+                raise OSError("Not supported by the operating system")
+            sock.setsockopt(socket.IPPROTO_TCP, option, value)
+        except OSError:
+            configured = False
+    if not configured and hasattr(socket, "SIO_KEEPALIVE_VALS"):
+        # Windows before Windows 10 version 1709 only sets the idle time and the interval, in milliseconds, with an
+        # ioctl. The number of probes is fixed by the operating system, so it does not count as configured. The
+        # TransportSocket of asyncio does not offer ioctl(), so it is called on a socket object, that shares the handle.
+        raw_socket = socket.socket(fileno=sock.fileno())
+        try:
+            raw_socket.ioctl(  # type: ignore[attr-defined]  # Only available on Windows
+                socket.SIO_KEEPALIVE_VALS, (1, round(idle * 1000), round(interval * 1000))
+            )
+        except OSError:
+            pass
+        finally:
+            raw_socket.detach()  # Do not close the socket of the connection
+    return configured
 
 
 class _AsyncIPConnectionPool:
@@ -45,8 +107,18 @@ class _AsyncIPConnectionPool:
     _connections: dict[tuple[str, int], _AsyncPooledIPConnection] = {}
 
     @classmethod
-    async def connect(
-        cls, hostname: str, port: int, timeout: float, client: AsyncSharedIPConnection
+    async def connect(  # pylint: disable=too-many-arguments  # The keepalive settings are keyword-only
+        cls,
+        hostname: str,
+        port: int,
+        timeout: float,
+        client: AsyncSharedIPConnection,
+        *,
+        keepalive: tuple[float, float, int] = (
+            DEFAULT_KEEPALIVE_IDLE,
+            DEFAULT_KEEPALIVE_INTERVAL,
+            DEFAULT_KEEPALIVE_COUNT,
+        ),
     ) -> _AsyncPooledIPConnection:
         """
         Either returns a new connection or if the hostname/port combination is known, returns
@@ -64,12 +136,20 @@ class _AsyncIPConnectionPool:
             timeout of all operation in seconds.
         client: AsyncSharedIPConnection
             the shared ip connection
+        keepalive: tuple of float, float and int
+            The keepalive idle time, interval and count of a new connection, see `_AsyncIPConnection`
         """
         try:
             if (hostname, port) not in cls._connections:
                 # Create a new connection
+                idle, interval, count = keepalive
                 cls._connections[(hostname, port)] = _AsyncPooledIPConnection(
-                    hostname=hostname, port=port, timeout=timeout
+                    hostname=hostname,
+                    port=port,
+                    timeout=timeout,
+                    keepalive_idle=idle,
+                    keepalive_interval=interval,
+                    keepalive_count=count,
                 )
 
             await cls._connections[(hostname, port)].connect_client(client)
@@ -106,7 +186,7 @@ class _AsyncIPConnectionPool:
                 del cls._connections[(hostname, port)]
 
 
-class _AsyncIPConnection:
+class _AsyncIPConnection:  # pylint: disable=too-many-instance-attributes
     """
     A basic IP connection. It handles reading, writing, connecting and disconnecting an IP connection
     in Python AsyncIO.
@@ -152,18 +232,69 @@ class _AsyncIPConnection:
         """
         return self.__writer is not None and not self.__writer.is_closing()
 
-    def __init__(self, hostname: str | None = None, port: int = 1234, timeout: float | None = None) -> None:
+    @property
+    def keepalive(self) -> tuple[float, float, int]:
+        """
+        Returns
+        -------
+        tuple of float, float and int
+            The keepalive idle time and interval in seconds and the number of probes
+        """
+        return self.__keepalive
+
+    @property
+    def keepalive_configured(self) -> bool:
+        """
+        Returns
+        -------
+        bool
+            True, if the operating system detects a vanished host with TCP keepalive. If False, the host must be
+            probed by the application.
+        """
+        return self.__keepalive_configured
+
+    @property
+    def last_activity(self) -> float:
+        """
+        Returns
+        -------
+        float
+            The time of the event loop, when the connection was last used to read or write
+        """
+        return self.__last_activity
+
+    def __init__(  # pylint: disable=too-many-arguments  # The keepalive settings are keyword-only
+        self,
+        hostname: str | None = None,
+        port: int = 1234,
+        timeout: float | None = None,
+        *,
+        keepalive_idle: float = DEFAULT_KEEPALIVE_IDLE,
+        keepalive_interval: float = DEFAULT_KEEPALIVE_INTERVAL,
+        keepalive_count: int = DEFAULT_KEEPALIVE_COUNT,
+    ) -> None:
         """
         Parameters
         ----------
         timeout: float, default=None
             timeout of all operation in seconds. Use DEFAULT_WAIT_TIMEOUT if None is set
+        keepalive_idle: float, default=DEFAULT_KEEPALIVE_IDLE
+            The time in seconds without data, before the host is probed. A host that vanished without closing the
+            connection, e.g. after a power loss, is detected after `keepalive_idle` + `keepalive_interval` *
+            `keepalive_count` seconds. The connection is then closed, and the next read or write fails.
+        keepalive_interval: float, default=DEFAULT_KEEPALIVE_INTERVAL
+            The time in seconds between two unanswered probes
+        keepalive_count: int, default=DEFAULT_KEEPALIVE_COUNT
+            The number of unanswered probes, after which the host is considered dead
         """
         self.__host = hostname, port
         self.__writer: asyncio.StreamWriter | None
         self.__reader: asyncio.StreamReader | None
         self.__writer, self.__reader = None, None
         self.__timeout = DEFAULT_WAIT_TIMEOUT if timeout is None else timeout
+        self.__keepalive = keepalive_idle, keepalive_interval, keepalive_count
+        self.__keepalive_configured = False
+        self.__last_activity = 0.0
 
         self.__logger = logging.getLogger(__name__)
         self.__logger.setLevel(logging.WARNING)  # Only log really important messages
@@ -199,16 +330,10 @@ class _AsyncIPConnection:
         try:
             self.__writer.write(data)
             await self.__writer.drain()
+            self.__last_activity = asyncio.get_running_loop().time()
         except ConnectionResetError:
             self.__logger.error("Connection lost while sending data to host '%s:%d'.", *self.__host)
-            try:
-                # This will call drain() again, and likely fail, but disconnect() should be the only place
-                # to remove the reader and writer.
-                await self.disconnect()
-            except Exception:  # pylint: disable=broad-except
-                # We could get back *anything*. So we catch everything and throw it away.
-                # We are shutting down anyway.
-                self.__logger.exception("Exception during write error.")
+            await self.__disconnect_quietly("Exception during write error.")
             raise ConnectionLostError(
                 f"Prologix IP connection error. Connection lost to host '{self.__host[0]}:{self.__host[1]}'."
             ) from None
@@ -241,40 +366,36 @@ class _AsyncIPConnection:
         timeout = self.__timeout if timeout is None else timeout
 
         async with self.__lock:
-            if self.is_connected:  # We need to check again, because the connection might have closed by now
-                try:
-                    async with asyncio.timeout(timeout):
-                        if length is not None:
-                            data = await self.__reader.readexactly(length)
-                        elif eol_character is not None:
-                            data = await self.__reader.readuntil(eol_character)
-                        else:
-                            raise TypeError("Either specify the eol_character or the number of bytes to read.")
+            if not self.is_connected:  # We need to check again, because the connection might have closed by now
+                raise NotConnectedError("Prologix IP connection not connected")
+            try:
+                async with asyncio.timeout(timeout):
+                    if length is not None:
+                        data = await self.__reader.readexactly(length)
+                    elif eol_character is not None:
+                        data = await self.__reader.readuntil(eol_character)
+                    else:
+                        raise TypeError("Either specify the eol_character or the number of bytes to read.")
 
-                    self.__logger.debug("Data read: %s", data)
-                    return data
-                except TimeoutError:
+                self.__logger.debug("Data read: %s", data)
+                self.__last_activity = asyncio.get_running_loop().time()
+                return data
+            except asyncio.IncompleteReadError as exc:
+                if len(exc.partial) > 0:
+                    self.__logger.warning("Incomplete read request from host (%s:%d). Check your data.", *self.__host)
+                    return exc.partial
+            except OSError as exc:
+                if isinstance(exc, TimeoutError) and exc.errno is None:
+                    # The timeout of this read. An ETIMEDOUT of the socket, raised if the TCP keepalive of the
+                    # operating system declared the host dead, is a lost connection.
                     self.__logger.debug("Timeout (>%s s) while reading data.", timeout)
                     raise
-                except asyncio.IncompleteReadError as exc:
-                    if len(exc.partial) > 0:  # pylint: disable=no-else-return
-                        self.__logger.warning(
-                            "Incomplete read request from host (%s:%d). Check your data.", *self.__host
-                        )
-                        return exc.partial
-                    else:
-                        self.__logger.error("Connection error. The host (%s:%d) did not reply.", *self.__host)
-                        try:
-                            await self.disconnect()
-                        except Exception:  # pylint: disable=broad-except
-                            # We could get back *anything*. So we catch everything and throw it away.
-                            # We are shutting down anyway.
-                            self.__logger.exception("Exception during read error.")
-                        raise ConnectionLostError(
-                            f"Prologix IP connection error. The host '{self.__host[0]}:{self.__host[1]}' did not reply"
-                        ) from None
-            else:
-                raise NotConnectedError("Prologix IP connection not connected")
+            # The host has closed the connection or it is gone
+            self.__logger.error("Connection error. The host (%s:%d) did not reply.", *self.__host)
+            await self.__disconnect_quietly("Exception during read error.")
+            raise ConnectionLostError(
+                f"Prologix IP connection error. The host '{self.__host[0]}:{self.__host[1]}' did not reply"
+            ) from None
 
     async def connect(self, hostname: str | None = None, port: int | None = None) -> None:
         """
@@ -310,7 +431,25 @@ class _AsyncIPConnection:
                 raise
 
             self.__lock = asyncio.Lock()
+            self.__last_activity = asyncio.get_running_loop().time()
+            # Detect a host, that vanished without closing the connection. Let the operating system do it, if it can.
+            sock = self.__writer.get_extra_info("socket")
+            self.__keepalive_configured = sock is not None and enable_tcp_keepalive(sock, *self.__keepalive)
+            if not self.__keepalive_configured:
+                self.__logger.info("TCP keepalive is not supported for host '%s:%d'.", *self.__host)
             self.__logger.info("Prologix IP connection (%s:%d) connected", *self.__host)
+
+    async def __disconnect_quietly(self, message: str) -> None:
+        """
+        Disconnect after the connection was lost. This will call drain() again, and likely fail, but disconnect()
+        should be the only place to remove the reader and writer.
+        """
+        try:
+            await self.disconnect()
+        except Exception:  # pylint: disable=broad-except
+            # We could get back *anything*. So we catch everything and throw it away.
+            # We are shutting down anyway.
+            self.__logger.exception(message)
 
     async def disconnect(self) -> None:
         """
@@ -368,17 +507,85 @@ class _AsyncPooledIPConnection(_AsyncIPConnection):
         """
         return self.__meta
 
-    def __init__(self, hostname: str, port: int, timeout: float | None = None) -> None:
+    def __init__(self, hostname: str, port: int, timeout: float | None = None, **keepalive: Any) -> None:
         """
         Parameters
         ----------
         timeout: float, default=None
             timeout of all operation in seconds. Use DEFAULT_WAIT_TIMEOUT if None is set
+        keepalive:
+            The keepalive settings `keepalive_idle`, `keepalive_interval` and `keepalive_count` of
+            `_AsyncIPConnection`
         """
-        super().__init__(hostname=hostname, port=port, timeout=timeout)
+        super().__init__(hostname=hostname, port=port, timeout=timeout, **keepalive)
         self.__clients: set[AsyncSharedIPConnection] = set()
         self.__meta: dict[str, Any] = {}
         self.__lock: asyncio.Lock = asyncio.Lock()
+        self.__probe: asyncio.Task[None] | None = None
+        self.__logger = logging.getLogger(__name__)
+
+    def __may_probe(self) -> bool:
+        """
+        The adapter only sends data, when it is asked to, if it is the controller of the bus (++mode 1) and does not
+        address the instrument to talk after each write (++auto 0). Otherwise, the answer of an instrument or the data
+        of the bus controller may arrive at any time, and the probe could swallow it. The state is stored in the
+        metadata by `AsyncPrologixGpibController`, together with the lock, that it holds for every command.
+        """
+        device_mode = self.__meta.get("device_mode")
+        return (
+            "lock" in self.__meta
+            and getattr(device_mode, "value", None) == 1  # DeviceMode.CONTROLLER
+            and self.__meta.get("read_after_write") is False
+        )
+
+    async def __probe_loop(self) -> None:
+        """
+        The fallback for operating systems, that do not support TCP keepalive with custom timings: Ask the adapter for
+        its version, if the connection was idle for the keepalive idle time. The version is answered by the adapter
+        itself, it does not use the GPIB bus or change the state of the adapter. If the answer does not arrive within
+        `keepalive_interval` * `keepalive_count`, the adapter is gone and the connection is closed. The probe holds the
+        lock of the adapter, so it never interleaves with the commands of the GPIB devices.
+        """
+        idle, interval, count = self.keepalive
+        loop = asyncio.get_running_loop()
+        while self.is_connected:
+            idle_for = loop.time() - self.last_activity
+            if idle_for < idle:
+                await asyncio.sleep(idle - idle_for)
+                continue
+            if not self.__may_probe():
+                await asyncio.sleep(idle)  # The state of the adapter might change
+                continue
+            async with self.__meta["lock"]:
+                # Check again, someone might have used the connection, while we were waiting for the lock
+                if not self.is_connected or loop.time() - self.last_activity < idle or not self.__may_probe():
+                    continue
+                self.__logger.debug("Probing the idle host '%s:%d'", self.hostname, self.port)
+                try:
+                    await self.write(b"++ver\n")
+                    await self.read(eol_character=b"\n", timeout=interval * count)
+                except TimeoutError:
+                    self.__logger.error(
+                        "The host '%s:%d' did not answer the probe. Closing the connection.", self.hostname, self.port
+                    )
+                    await self.disconnect()
+                    return
+                except ConnectionError:
+                    return  # The connection was closed and the error was raised by read() or write() already
+
+    @override
+    async def disconnect(self) -> None:
+        """
+        Stop the probe, then disconnect the IP connection and make sure all buffers are flushed.
+        """
+        probe, self.__probe = self.__probe, None
+        if probe is not None and probe is not asyncio.current_task():
+            probe.cancel()
+            try:
+                await probe
+            except asyncio.CancelledError:
+                pass
+        await super().disconnect()
 
     async def connect_client(self, client: AsyncSharedIPConnection) -> None:
         """
@@ -406,6 +613,8 @@ class _AsyncPooledIPConnection(_AsyncIPConnection):
                 self.__clients.add(client)
                 was_connected = self.is_connected
                 await super().connect()  # The `connect()` call is free, if the connection is already connected
+                if not self.keepalive_configured and (self.__probe is None or self.__probe.done()):
+                    self.__probe = asyncio.create_task(self.__probe_loop())
                 if not was_connected:
                     # This is a new connection or a reconnect after the connection was lost, possibly because the
                     # adapter rebooted. The cached hardware state can no longer be trusted, so drop it but keep the
@@ -439,7 +648,7 @@ class _AsyncPooledIPConnection(_AsyncIPConnection):
                     # Lock the connection
                     async with self.__lock:
                         if len(self.__clients) == 1:
-                            await super().disconnect()
+                            await self.disconnect()
             finally:
                 # Always remove the client, no matter what happened
                 # Discard the client as it *might* not be in the set if there was an error during connect
@@ -495,10 +704,38 @@ class AsyncSharedIPConnection:
         """
         return self.__timeout
 
-    def __init__(self, hostname: str, port: int = 1234, timeout: float | None = None) -> None:
+    def __init__(  # pylint: disable=too-many-arguments  # The keepalive settings are keyword-only
+        self,
+        hostname: str,
+        port: int = 1234,
+        timeout: float | None = None,
+        *,
+        keepalive_idle: float = DEFAULT_KEEPALIVE_IDLE,
+        keepalive_interval: float = DEFAULT_KEEPALIVE_INTERVAL,
+        keepalive_count: int = DEFAULT_KEEPALIVE_COUNT,
+    ) -> None:
+        """
+        Parameters
+        ----------
+        hostname: str
+            hostname of the connection
+        port: int, default=1234
+            port of the connection
+        timeout: float, default=None
+            timeout of all operation in seconds. Use DEFAULT_WAIT_TIMEOUT if None is set
+        keepalive_idle: float, default=DEFAULT_KEEPALIVE_IDLE
+            The time in seconds without data, before the host is probed. A host that vanished without closing the
+            connection, e.g. after a power loss, is detected after `keepalive_idle` + `keepalive_interval` *
+            `keepalive_count` seconds. The settings of the first client of a host are used for the shared connection.
+        keepalive_interval: float, default=DEFAULT_KEEPALIVE_INTERVAL
+            The time in seconds between two unanswered probes
+        keepalive_count: int, default=DEFAULT_KEEPALIVE_COUNT
+            The number of unanswered probes, after which the host is considered dead
+        """
         self.__timeout = DEFAULT_WAIT_TIMEOUT if timeout is None else timeout
         self.__hostname = hostname
         self.__port = port
+        self.__keepalive = keepalive_idle, keepalive_interval, keepalive_count
         self.__conn: _AsyncPooledIPConnection | None = None
 
     async def __aenter__(self) -> Self:
@@ -519,7 +756,7 @@ class AsyncSharedIPConnection:
         Get a connection from the connection pool.
         """
         self.__conn = await _AsyncIPConnectionPool.connect(
-            hostname=self.__hostname, port=self.__port, timeout=self.__timeout, client=self
+            hostname=self.__hostname, port=self.__port, timeout=self.__timeout, client=self, keepalive=self.__keepalive
         )
 
     async def disconnect(self) -> None:
