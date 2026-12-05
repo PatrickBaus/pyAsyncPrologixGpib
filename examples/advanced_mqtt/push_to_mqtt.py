@@ -30,7 +30,7 @@ from decimal import Decimal
 from random import uniform
 from uuid import UUID
 
-import asyncio_mqtt
+import aiomqtt
 import simplejson as json
 
 from prologix_gpib_async import AsyncPrologixGpibEthernetController
@@ -114,7 +114,7 @@ async def data_consumer(input_queue: asyncio.Queue[Decimal], reconnect_interval:
     payload: str | None = None
     while "not connected":
         try:
-            async with asyncio_mqtt.Client(MQTT_HOST) as mqtt_client:
+            async with aiomqtt.Client(MQTT_HOST) as mqtt_client:
                 while "loop not cancelled":
                     # Only get a new value from the queue, if we have successfully sent it to the network
                     if payload is None:
@@ -132,7 +132,7 @@ async def data_consumer(input_queue: asyncio.Queue[Decimal], reconnect_interval:
                     await mqtt_client.publish(MQTT_TOPIC, payload=payload, qos=2)
                     payload = None
                     input_queue.task_done()  # finally mark the job as done
-        except asyncio_mqtt.error.MqttError as exc:
+        except aiomqtt.MqttError as exc:
             print(f"MQTT error: {exc}. Retrying.")
             await asyncio.sleep(reconnect_interval)
 
