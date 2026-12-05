@@ -1,0 +1,6 @@
+# The dependencies of the example. requirements.txt is generated from this file and pins every package with its hashes:
+#   pip-compile --allow-unsafe --generate-hashes --strip-extras --output-file=requirements.txt requirements.in
+# Install with: pip install --require-hashes -r requirements.txt
+aiomqtt~=2.5.1
+prologix_gpib_async~=1.7.0
+simplejson~=4.3.0
