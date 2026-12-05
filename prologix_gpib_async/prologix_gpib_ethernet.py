@@ -3,7 +3,12 @@ This file contains classes for the Prologix GPIB Ethernet adapter.
 The manual can be found here: http://prologix.biz/downloads/PrologixGpibEthernetManual.pdf
 """
 
-from .ip_connection import AsyncSharedIPConnection
+from .ip_connection import (
+    DEFAULT_KEEPALIVE_COUNT,
+    DEFAULT_KEEPALIVE_IDLE,
+    DEFAULT_KEEPALIVE_INTERVAL,
+    AsyncSharedIPConnection,
+)
 from .prologix_gpib_async import EosMode
 from .prologix_gpib_base import AsyncPrologixGpibController, AsyncPrologixGpibDevice
 
@@ -45,8 +50,19 @@ class AsyncPrologixGpibEthernetController(AsyncPrologixGpibController):
         eos_mode: EosMode = EosMode.APPEND_NONE,
         ethernet_timeout: float = 1,  # in seconds
         wait_delay: float = 0.25,  # in s seconds
+        *,
+        keepalive_idle: float = DEFAULT_KEEPALIVE_IDLE,  # in seconds, see AsyncSharedIPConnection
+        keepalive_interval: float = DEFAULT_KEEPALIVE_INTERVAL,  # in seconds
+        keepalive_count: int = DEFAULT_KEEPALIVE_COUNT,
     ) -> None:
-        conn = AsyncSharedIPConnection(hostname=hostname, port=port, timeout=timeout + ethernet_timeout)  # in seconds
+        conn = AsyncSharedIPConnection(
+            hostname=hostname,
+            port=port,
+            timeout=timeout + ethernet_timeout,  # in seconds
+            keepalive_idle=keepalive_idle,
+            keepalive_interval=keepalive_interval,
+            keepalive_count=keepalive_count,
+        )
         super().__init__(
             conn=conn,
             pad=pad,
@@ -94,8 +110,19 @@ class AsyncPrologixGpibEthernetDevice(AsyncPrologixGpibDevice):
         eos_mode: EosMode = EosMode.APPEND_NONE,
         ethernet_timeout: float = 1,  # in seconds
         wait_delay: float = 0.25,  # in seconds
+        *,
+        keepalive_idle: float = DEFAULT_KEEPALIVE_IDLE,  # in seconds, see AsyncSharedIPConnection
+        keepalive_interval: float = DEFAULT_KEEPALIVE_INTERVAL,  # in seconds
+        keepalive_count: int = DEFAULT_KEEPALIVE_COUNT,
     ) -> None:
-        conn = AsyncSharedIPConnection(hostname=hostname, port=port, timeout=ethernet_timeout)  # in seconds
+        conn = AsyncSharedIPConnection(
+            hostname=hostname,
+            port=port,
+            timeout=ethernet_timeout,  # in seconds
+            keepalive_idle=keepalive_idle,
+            keepalive_interval=keepalive_interval,
+            keepalive_count=keepalive_count,
+        )
         super().__init__(
             conn=conn,
             pad=pad,
