@@ -41,7 +41,7 @@ def probe_of(port: int) -> asyncio.Task[None] | None:
     return probe
 
 
-def options_of(port: int) -> tuple[int, int, int, int]:
+def options_of(port: int) -> tuple[int, int, int, int, int]:
     """The keepalive options of the socket of the connection to the adapter"""
     writer: asyncio.StreamWriter = getattr(pooled(port), "_AsyncIPConnection__writer")
     sock = writer.get_extra_info("socket")
@@ -50,6 +50,7 @@ def options_of(port: int) -> tuple[int, int, int, int]:
         sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE),
         sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL),
         sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT),
+        sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT),
     )
 
 
@@ -68,7 +69,14 @@ async def until(condition: Any) -> None:
 @pytest.fixture(name="unsupported")
 def unsupported_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
     """An operating system, that cannot set the timings of TCP keepalive."""
-    for name in ("TCP_KEEPIDLE", "TCP_KEEPALIVE", "TCP_KEEPINTVL", "TCP_KEEPCNT", "SIO_KEEPALIVE_VALS"):
+    for name in (
+        "TCP_KEEPIDLE",
+        "TCP_KEEPALIVE",
+        "TCP_KEEPINTVL",
+        "TCP_KEEPCNT",
+        "TCP_USER_TIMEOUT",
+        "SIO_KEEPALIVE_VALS",
+    ):
         monkeypatch.delattr(socket, name, raising=False)
 
 
@@ -93,14 +101,14 @@ class FakeSocket:  # pylint: disable=too-few-public-methods
 def test_keepalive_is_enabled_on_the_socket() -> None:
     """The options are set on the socket of the connection. Without other settings, the defaults are used."""
 
-    async def main(**settings: Any) -> tuple[tuple[int, int, int, int], bool]:
+    async def main(**settings: Any) -> tuple[tuple[int, int, int, int, int], bool]:
         async with FakePrologix() as adapter:
             async with controller(adapter.port, **settings):
                 return options_of(adapter.port), pooled(adapter.port).keepalive_configured
 
     assert (DEFAULT_KEEPALIVE_IDLE, DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_COUNT) == (10, 5, 3)
-    assert run(main()) == ((1, 10, 5, 3), True)
-    assert run(main(keepalive_idle=30, keepalive_interval=2.4, keepalive_count=7)) == ((1, 30, 2, 7), True)
+    assert run(main()) == ((1, 10, 5, 3, 25000), True)
+    assert run(main(keepalive_idle=30, keepalive_interval=2.4, keepalive_count=7)) == ((1, 30, 2, 7, 44000), True)
 
 
 @pytest.mark.skipif(not hasattr(socket, "TCP_KEEPIDLE"), reason="Linux only")
@@ -124,6 +132,7 @@ def test_keepalive_on_linux(monkeypatch: pytest.MonkeyPatch, unsupported: None) 
     monkeypatch.setattr(socket, "TCP_KEEPIDLE", 4, raising=False)
     monkeypatch.setattr(socket, "TCP_KEEPINTVL", 5, raising=False)
     monkeypatch.setattr(socket, "TCP_KEEPCNT", 6, raising=False)
+    monkeypatch.setattr(socket, "TCP_USER_TIMEOUT", 18, raising=False)
     sock = FakeSocket()
     assert enable_tcp_keepalive(sock, 0.2, 1.6, 0)
     assert sock.options == {
@@ -131,17 +140,22 @@ def test_keepalive_on_linux(monkeypatch: pytest.MonkeyPatch, unsupported: None) 
         (socket.IPPROTO_TCP, 4): 1,
         (socket.IPPROTO_TCP, 5): 2,
         (socket.IPPROTO_TCP, 6): 1,
+        # The data may stay unacknowledged as long as keepalive waits, in milliseconds of the rounded values
+        (socket.IPPROTO_TCP, 18): 3000,
     }
 
 
 def test_keepalive_on_macos(monkeypatch: pytest.MonkeyPatch, unsupported: None) -> None:
-    """macOS calls the idle time TCP_KEEPALIVE"""
+    """
+    macOS calls the idle time TCP_KEEPALIVE. It has no TCP_USER_TIMEOUT, so data, that is not acknowledged, would be
+    retransmitted for minutes. The probe of the application must detect it, so keepalive does not count as configured.
+    """
     del unsupported
     monkeypatch.setattr(socket, "TCP_KEEPALIVE", 0x10, raising=False)
     monkeypatch.setattr(socket, "TCP_KEEPINTVL", 0x101, raising=False)
     monkeypatch.setattr(socket, "TCP_KEEPCNT", 0x102, raising=False)
     sock = FakeSocket()
-    assert enable_tcp_keepalive(sock, 10, 5, 3)
+    assert not enable_tcp_keepalive(sock, 10, 5, 3)
     assert sock.options == {
         (socket.SOL_SOCKET, socket.SO_KEEPALIVE): 1,
         (socket.IPPROTO_TCP, 0x10): 10,
