@@ -35,7 +35,7 @@ dependencies = []
 [project.optional-dependencies]
 # Needed to run the scripts in examples/
 examples = [
-    "asyncio-mqtt", "simplejson",
+    "aiomqtt", "simplejson",
 ]
 # Needed to run the test suite. pytest-cov measures the coverage, see the [tool.coverage] sections below.
 test = [
