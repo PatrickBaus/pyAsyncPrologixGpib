@@ -2,5 +2,5 @@
 #   pip-compile --allow-unsafe --generate-hashes --strip-extras --output-file=requirements.txt requirements.in
 # Install with: pip install --require-hashes -r requirements.txt
 aiomqtt~=2.5.1
-prologix_gpib_async~=1.7.0
+prologix_gpib_async~=1.8.1
 simplejson~=4.3.0
