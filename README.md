@@ -13,6 +13,22 @@ makes it possible to control multiple GPIB controllers at once and work with lar
 
 The library is fully type-hinted.
 
+<!-- START doctoc generated TOC please keep comment here to allow auto update -->
+<!-- DON'T EDIT THIS SECTION, INSTEAD RE-RUN doctoc TO UPDATE -->
+
+## Contents
+
+- [Supported Hardware](#supported-hardware)
+- [Setup](#setup)
+- [Usage](#usage)
+- [Support for Multiple Devices](#support-for-multiple-devices)
+- [Versioning](#versioning)
+- [Documentation](#documentation)
+- [Authors](#authors)
+- [License](#license)
+
+<!-- END doctoc -->
+
 ## Supported Hardware
 |Device|Supported|Tested|Comments|
 |--|--|--|--|
