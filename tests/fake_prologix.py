@@ -49,6 +49,15 @@ class FakePrologix:
             writer.close()
         self.__writers.clear()
 
+    async def reply_to(self, line: bytes, writer: asyncio.StreamWriter) -> None:
+        """Answer a received line. Override this to simulate an instrument."""
+        reply = self.replies.get(line)
+        if isinstance(reply, list):
+            reply = reply.pop(0) if len(reply) > 1 else reply[0]
+        if reply is not None:
+            writer.write(reply)
+            await writer.drain()
+
     async def __handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.connections += 1
         self.__writers.append(writer)
@@ -59,12 +68,7 @@ class FakePrologix:
                     break
                 line = line.rstrip(b"\n")
                 self.lines.append(line)
-                reply = self.replies.get(line)
-                if isinstance(reply, list):
-                    reply = reply.pop(0) if len(reply) > 1 else reply[0]
-                if reply is not None:
-                    writer.write(reply)
-                    await writer.drain()
+                await self.reply_to(line, writer)
         except (ConnectionError, asyncio.CancelledError):
             pass
         finally:
