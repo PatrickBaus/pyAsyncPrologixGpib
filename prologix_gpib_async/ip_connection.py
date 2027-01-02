@@ -476,6 +476,13 @@ class _AsyncIPConnection:  # pylint: disable=too-many-instance-attributes
                 self.__lock = None
                 self.__logger.info("Prologix IP connection closed")
 
+    def _close(self) -> None:
+        """
+        Close the connection without waiting for it. Unlike `disconnect()`, this can be used while being cancelled.
+        """
+        assert self.__writer is not None
+        self.__writer.close()
+
     @staticmethod
     async def __flush(writer: StreamWriter) -> None:
         # Flush data
@@ -533,6 +540,7 @@ class _AsyncPooledIPConnection(_AsyncIPConnection):
         self.__meta: dict[str, Any] = {}
         self.__lock: asyncio.Lock = asyncio.Lock()
         self.__probe: asyncio.Task[None] | None = None
+        self.__reply_pending = False  # True, if the connection was closed to discard the reply to an aborted command
         self.__logger = logging.getLogger(__name__)
 
     def __may_probe(self) -> bool:
@@ -575,8 +583,9 @@ class _AsyncPooledIPConnection(_AsyncIPConnection):
                     continue
                 self.__logger.debug("Probing the idle host '%s:%d'", self.hostname, self.port)
                 try:
+                    # Use the plain read, because a dead connection must stay closed, when the probe times out
                     await self.write(b"++ver\n")
-                    await self.read(eol_character=b"\n", timeout=interval * count)
+                    await super().read(eol_character=b"\n", timeout=interval * count)
                 except TimeoutError:
                     self.__logger.error(
                         "The host '%s:%d' did not answer the probe. Closing the connection.", self.hostname, self.port
@@ -585,6 +594,87 @@ class _AsyncPooledIPConnection(_AsyncIPConnection):
                     return
                 except ConnectionError:
                     return  # The connection was closed and the error was raised by read() or write() already
+
+    def __discard_reply(self) -> None:
+        """
+        Close the connection after a command was aborted. Its reply may still arrive and a reply does not tell which
+        command it belongs to, so the next client would mistake it for its own. The next write connects again.
+        """
+        if self.is_connected:  # A connection, that was lost in the meantime, stays closed
+            self._close()
+            self.__reply_pending = True
+            self.__clear_state()  # Makes the next client send its configuration again
+
+    def __clear_state(self) -> None:
+        """
+        Forget the cached hardware state, but keep the lock, because other clients might be waiting on it.
+        """
+        lock = self.__meta.get("lock")
+        self.__meta.clear()
+        if lock is not None:
+            self.__meta["lock"] = lock
+
+    async def __open(self) -> None:
+        """
+        Connect to the host, if not connected, and start the probe if needed. This function needs a lock on self.__lock.
+        """
+        was_connected = self.is_connected
+        await super().connect()  # The `connect()` call is free, if the connection is already connected
+        self.__reply_pending = False
+        if not self.keepalive_configured and (self.__probe is None or self.__probe.done()):
+            self.__probe = asyncio.create_task(self.__probe_loop())
+        if not was_connected:
+            # This is a new connection or a reconnect after the connection was lost, possibly because the adapter
+            # rebooted. The cached hardware state can no longer be trusted.
+            self.__clear_state()
+
+    @override
+    async def write(self, data: bytes) -> None:
+        """
+        Send data to the client and make sure the buffer is emptied. Connects again, if the connection was closed to
+        discard the reply to an aborted command.
+
+        Parameters
+        ----------
+        data: bytes
+            data to be sent to the host
+        """
+        if self.__reply_pending:
+            async with self.__lock:
+                await self.__open()
+        try:
+            await super().write(data)
+        except asyncio.CancelledError:
+            self.__discard_reply()
+            raise
+
+    @override
+    async def read(
+        self, length: int | None = None, eol_character: bytes | None = None, timeout: float | None = None
+    ) -> bytes:
+        """
+        Read from the host, see `_AsyncIPConnection.read()`. If the read times out or is cancelled, the connection is
+        closed to discard the late reply.
+
+        Parameters
+        ----------
+        length: int, default=None
+            number of bytes to be read if not None
+        eol_character: bytes, default=None
+            eol character to terminate the read if length is None.
+        timeout: float, default=None
+            timeout of this read in seconds. Uses the connection timeout if None.
+
+        Returns
+        ----------
+        bytes
+            data to be received from the host
+        """
+        try:
+            return await super().read(length, eol_character, timeout)
+        except (TimeoutError, asyncio.CancelledError):
+            self.__discard_reply()
+            raise
 
     @override
     async def disconnect(self) -> None:
@@ -624,18 +714,7 @@ class _AsyncPooledIPConnection(_AsyncIPConnection):
                 # Add the client again, because the lock might have been due to a pending disconnect, which would remove
                 # us from the set
                 self.__clients.add(client)
-                was_connected = self.is_connected
-                await super().connect()  # The `connect()` call is free, if the connection is already connected
-                if not self.keepalive_configured and (self.__probe is None or self.__probe.done()):
-                    self.__probe = asyncio.create_task(self.__probe_loop())
-                if not was_connected:
-                    # This is a new connection or a reconnect after the connection was lost, possibly because the
-                    # adapter rebooted. The cached hardware state can no longer be trusted, so drop it but keep the
-                    # lock, because other clients might be waiting on it.
-                    lock = self.__meta.get("lock")
-                    self.__meta.clear()
-                    if lock is not None:
-                        self.__meta["lock"] = lock
+                await self.__open()
         except Exception:
             # If there is *any* error, remove the client from the list of connected clients
             self.__clients.discard(client)
