@@ -5,11 +5,11 @@
 | Name                                              |    Stmts |     Miss |   Branch |   BrPart |    Cover |   Missing |
 |-------------------------------------------------- | -------: | -------: | -------: | -------: | -------: | --------: |
 | prologix\_gpib\_async/\_\_init\_\_.py             |        6 |        0 |        0 |        0 |     100% |           |
-| prologix\_gpib\_async/ip\_connection.py           |      309 |        0 |       70 |        0 |     100% |           |
+| prologix\_gpib\_async/ip\_connection.py           |      340 |        0 |       74 |        0 |     100% |           |
 | prologix\_gpib\_async/prologix\_gpib\_async.py    |      322 |        0 |       52 |        0 |     100% |           |
 | prologix\_gpib\_async/prologix\_gpib\_base.py     |       68 |        0 |        0 |        0 |     100% |           |
 | prologix\_gpib\_async/prologix\_gpib\_ethernet.py |       23 |        0 |        0 |        0 |     100% |           |
-| **TOTAL**                                         |  **728** |    **0** |  **122** |    **0** | **100%** |           |
+| **TOTAL**                                         |  **759** |    **0** |  **126** |    **0** | **100%** |           |
 
 
 ## Setup coverage badge
